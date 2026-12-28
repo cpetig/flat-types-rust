@@ -1,13 +1,16 @@
 mod error;
 mod index_type;
 mod integers;
+mod option;
 mod string;
 mod vec;
 mod view;
 mod writer;
 
 pub use error::Error;
-use index_type::IndexType;
+pub use index_type::IndexType;
+pub use integers::Plain;
+pub use option::{Option, Result};
 pub use string::String;
 pub use vec::Vec;
 pub use view::{View, Visit};
@@ -17,7 +20,8 @@ pub use writer::{Assign, Creator, Fill};
 mod tests {
     mod mystruct;
 
-    use super::*;
+    // explicit, because `*` would shadow Option and Result
+    use super::{Assign, Creator, Error, Fill, String, Vec, View, Visit};
     use mystruct::{MyStruct, SmallIndex};
 
     #[test]
@@ -112,5 +116,104 @@ mod tests {
         let view = writer.finish().expect("ready");
         dbg!(&view.buffer);
         assert_eq!(format!("{view:?}"), "MyStruct { a: [1, 2, 3], b: hello }");
+    }
+
+    #[repr(align(8))]
+    struct Aligned<const N: usize>([u8; N]);
+
+    /// u32 indices: the canonical ABI layout with self-relative pointers
+    #[test]
+    fn canonical_layout() {
+        let mut buffer = Aligned([0u8; 64]);
+        let mut writer = Creator::<Vec<String<u32>, u32>>::new(&mut buffer.0);
+        writer.allocate(2).unwrap();
+        writer.push(|w| w.set("ab")).unwrap();
+        writer.push(|w| w.set("c")).unwrap();
+        let view = writer.finish().unwrap();
+        assert_eq!(view.count(), 2);
+        assert_eq!(view.get(1).unwrap().as_str(), "c");
+        assert!(view.get(2).is_none());
+        #[rustfmt::skip]
+        assert_eq!(view.buffer, [
+            8, 0, 0, 0, 2, 0, 0, 0, // vec
+            16, 0, 0, 0, 2, 0, 0, 0, // first string
+            10, 0, 0, 0, 1, 0, 0, 0, // second string
+            b'a', b'b', b'c',
+        ]);
+    }
+
+    #[test]
+    fn slices_are_aligned() {
+        let mut buffer = Aligned([0xffu8; 64]);
+        let mut writer = Creator::<Vec<Vec<f64, u32>, u32>>::new(&mut buffer.0);
+        writer.allocate(2).unwrap();
+        writer.push(|w| w.copy_from_slice(&[1.5])).unwrap();
+        writer
+            .push(|w| w.fill_slice(2, |s| s[1] = 2.5))
+            .unwrap();
+        let view = writer.finish().unwrap();
+        assert_eq!(view.get(0).unwrap().as_slice(), Some(&[1.5][..]));
+        assert_eq!(view.get(1).unwrap().as_slice(), Some(&[0.0, 2.5][..]));
+    }
+
+    #[test]
+    fn overflow_is_an_error() {
+        for size in 0..27 {
+            let mut buffer = Aligned([0u8; 27]);
+            let mut writer = Creator::<Vec<String<u32>, u32>>::new(&mut buffer.0[..size]);
+            let result = writer
+                .allocate(2)
+                .and_then(|()| writer.push(|w| w.set("ab")))
+                .and_then(|()| writer.push(|w| w.set("c")));
+            assert!(matches!(result, Err(Error::BufferTooSmall)), "{size}");
+            let mut buffer = Aligned([0u8; 27]);
+            if size < 4 {
+                let small = Creator::<u32>::new(&mut buffer.0[..size]).set(1);
+                assert!(matches!(small, Err(Error::BufferTooSmall)));
+            }
+        }
+        // a list which was never allocated in a too small buffer
+        let writer = Creator::<Vec<u32, u32>>::new(&mut []);
+        assert!(matches!(writer.finish(), Err(Error::BufferTooSmall)));
+    }
+
+    #[test]
+    fn ignored_error_cannot_be_finished() {
+        let mut buffer = Aligned([0u8; 20]);
+        let mut writer = Creator::<Vec<String<u32>, u32>>::new(&mut buffer.0);
+        writer.allocate(1).unwrap();
+        assert!(writer.push(|w| w.set("too long")).is_err());
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn foreign_view_is_rejected() {
+        let mut buffer = Aligned([0u8; 64]);
+        let mut writer = Creator::<Vec<u32, u32>>::new(&mut buffer.0);
+        writer.allocate(1).unwrap();
+        assert!(writer.push(|_| Ok(View::new(&[0; 60]))).is_err());
+    }
+
+    #[test]
+    fn option_and_result() {
+        type Text = String<u32>;
+        let mut buffer = Aligned([0u8; 64]);
+        let view = Creator::<super::Option<Text>>::new(&mut buffer.0)
+            .some(|w| w.set("hi"))
+            .unwrap();
+        assert_eq!(view.get().unwrap().as_str(), "hi");
+        assert_eq!(view.len(), 14);
+        let view = Creator::<super::Option<Text>>::new(&mut buffer.0)
+            .none()
+            .unwrap();
+        assert!(view.get().is_none());
+        let view = Creator::<super::Result<u64, Text>>::new(&mut buffer.0)
+            .err(|w| w.set("oh"))
+            .unwrap();
+        assert_eq!(format!("{view:?}"), "Err(oh)");
+        let view = Creator::<super::Result<(), Text>>::new(&mut buffer.0)
+            .ok(|w| w.unit())
+            .unwrap();
+        assert!(view.get().is_ok());
     }
 }

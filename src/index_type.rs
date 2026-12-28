@@ -5,21 +5,26 @@ pub trait IndexType {
     fn write(buffer: &mut [u8], value: usize) -> Result<usize, Error>;
 }
 
-impl IndexType for u8 {
-    fn read(buffer: &[u8]) -> usize {
-        buffer[0].into()
-    }
-
-    fn write(buffer: &mut [u8], value: usize) -> Result<usize, Error> {
-        let Ok(value) = u8::try_from(value) else {
-            return Err(Error::InvalidValue);
-        };
-        match buffer.get_mut(0) {
-            Some(b) => {
-                *b = value;
-                Ok(std::mem::size_of::<Self>())
+macro_rules! index_type {
+    ($($t:ty)*) => {$(
+        impl IndexType for $t {
+            fn read(buffer: &[u8]) -> usize {
+                const N: usize = std::mem::size_of::<$t>();
+                <$t>::from_le_bytes(buffer[..N].try_into().unwrap()) as usize
             }
-            std::option::Option::None => Err(Error::BufferTooSmall),
+
+            fn write(buffer: &mut [u8], value: usize) -> Result<usize, Error> {
+                const N: usize = std::mem::size_of::<$t>();
+                let value = <$t>::try_from(value).map_err(|_| Error::InvalidValue)?;
+                buffer
+                    .get_mut(..N)
+                    .ok_or(Error::BufferTooSmall)?
+                    .copy_from_slice(&value.to_le_bytes());
+                Ok(N)
+            }
         }
-    }
+    )*};
 }
+
+// u32 gives the layout of the canonical ABI for wasm32, just with self-relative pointers
+index_type!(u8 u16 u32);
