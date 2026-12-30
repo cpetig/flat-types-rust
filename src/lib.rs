@@ -156,6 +156,17 @@ mod tests {
         assert_eq!(view.get(1).unwrap().as_slice(), Some(&[0.0, 2.5][..]));
     }
 
+    /// The writers for C and C++ leave empty lists zero initialized
+    #[test]
+    fn empty_list_without_offset() {
+        // the list isn't aligned for its elements
+        let buffer = Aligned([0u8; 12]);
+        let view = View::<Vec<u64, u32>>::new(&buffer.0[4..]);
+        assert_eq!(view.count(), 0);
+        assert_eq!(view.iter().count(), 0);
+        assert_eq!(view.as_slice(), Some(&[][..]));
+    }
+
     #[test]
     fn overflow_is_an_error() {
         for size in 0..27 {

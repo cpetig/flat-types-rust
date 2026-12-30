@@ -41,6 +41,10 @@ impl<'a, T: Copy, IDX: IndexType + Copy> View<'a, Vec<T, IDX>> {
         T: Plain,
     {
         let count = self.count();
+        if count == 0 {
+            // nothing to locate: C and C++ leave the offset of an empty list at zero
+            return Some(&[]);
+        }
         let bytes = &self.elements()[..count.checked_mul(size_of::<T>())?];
         if cfg!(target_endian = "big") || bytes.as_ptr() as usize % align_of::<T>() != 0 {
             return None;
