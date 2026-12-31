@@ -1,3 +1,4 @@
+mod array;
 mod check;
 mod error;
 mod index_type;

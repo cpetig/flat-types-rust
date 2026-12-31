@@ -9,7 +9,8 @@
 //! | `bool`, `s8`, `u8`, .. `f64`, `char`, `string` | `0x7f`, `0x7e`, `0x7d`, .. `0x75`, `0x74`, `0x73` |
 //! | `record`, `tuple` | `0x72` number of fields, their types |
 //! | `variant` | `0x71` number of cases, for each `0x00` or `0x01` type |
-//! | `list` | `0x70` type |
+//! | `list`, `map` | `0x70` type, a `map` is a list of tuples (key and value) |
+//! | `list` with a fixed length | `0x67` type, number of elements |
 //! | `flags`, `enum` | `0x6e`, `0x6d` number of flags or cases |
 //! | `option` | `0x6b` type |
 //! | `result` | `0x6a`, for both cases `0x00` or `0x01` type |
@@ -25,6 +26,7 @@ const FLAGS: u8 = 0x6e;
 const ENUM: u8 = 0x6d;
 pub(crate) const OPTION: u8 = 0x6b;
 pub(crate) const RESULT: u8 = 0x6a;
+pub(crate) const ARRAY: u8 = 0x67;
 
 /// A description, see [`Flat::schema`](crate::Flat::schema)
 pub type Bytes = Vec<u8>;
@@ -32,6 +34,17 @@ pub type Bytes = Vec<u8>;
 /// Descriptions come from guests: this limits the recursion
 const MAX_DEPTH: u32 = 64;
 const MAX_LENGTH: usize = 65536;
+/// A block isn't larger, so there can't be a value of a larger type
+const MAX_SIZE: usize = u32::MAX as usize;
+
+/// LEB128
+pub(crate) fn write_number(out: &mut Bytes, mut value: usize) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
 
 /// A parsed description
 #[derive(Debug)]
@@ -56,6 +69,8 @@ enum Kind {
     Char,
     String,
     List(Box<Node>),
+    /// a list with a fixed length, stored in place
+    Array(Box<Node>, usize),
     /// position and type
     Record(Vec<(usize, Node)>),
     /// position of the payload
@@ -126,6 +141,17 @@ impl Parser<'_> {
             CHAR => plain(4, Kind::Char),
             STRING => reference(Kind::String),
             LIST => reference(Kind::List(Box::new(self.node(depth)?))),
+            ARRAY => {
+                let element = self.node(depth)?;
+                let count = self.number()? as usize;
+                Node {
+                    size: element.size.checked_mul(count).filter(|s| *s <= MAX_SIZE)?,
+                    align: element.align,
+                    always_valid: element.always_valid,
+                    dense: element.dense,
+                    kind: Kind::Array(Box::new(element), count),
+                }
+            }
             RECORD => {
                 let (mut end, mut align, mut fields) = (0usize, 1, Vec::new());
                 for _ in 0..self.number()? {
@@ -133,6 +159,9 @@ impl Parser<'_> {
                     let position = end.next_multiple_of(field.align);
                     end = position + field.size;
                     align = align.max(field.align);
+                    if end > MAX_SIZE {
+                        return None;
+                    }
                     fields.push((position, field));
                 }
                 let size = end.next_multiple_of(align);
@@ -221,6 +250,9 @@ impl Node {
                     && (element.always_valid
                         || (0..len)
                             .all(|i| element.check(&data[offset + i * element.size..], checker)))
+            }
+            Kind::Array(element, count) => {
+                (0..*count).all(|i| element.check(&data[i * element.size..], checker))
             }
             Kind::Record(fields) => {
                 (fields.iter()).all(|(position, field)| field.check(&data[*position..], checker))
@@ -352,6 +384,11 @@ impl Node {
                     for i in 0..len {
                         element.mark(data, start + offset + i * element.size, used);
                     }
+                }
+            }
+            Kind::Array(element, count) => {
+                for i in 0..*count {
+                    element.mark(data, start + i * element.size, used);
                 }
             }
             Kind::Record(fields) => {

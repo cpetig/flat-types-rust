@@ -296,6 +296,56 @@ fn empty_lists_ignore_the_offset() {
     assert_eq!(view.as_str(), "");
 }
 
+/// `list<T, N>` is stored in place
+#[test]
+fn fixed_length() {
+    type Rows = [flat::Tuple2<[Text; 2], [u16; 3]>; 2];
+    let write = |old: u8, count: usize| {
+        let mut buffer = Aligned([old; 1024]);
+        let mut rows = Creator::<Rows>::new(&mut buffer.0);
+        for i in 0..count {
+            rows.push(|mut w| {
+                w.set_0(|mut w| {
+                    w.push(|w| w.set("first"))?;
+                    w.push(|w| w.set(["y", "x"][i]))?;
+                    w.finish()
+                })?;
+                w.set_1(|w| w.set([1, 2, i as u16]))?;
+                w.finish()
+            })
+            .unwrap();
+        }
+        (rows.finish().map(|view| view.len()), buffer)
+    };
+    assert!(write(0, 1).0.is_err()); // incomplete
+    let (size, mut buffer) = write(0xa5, 2);
+    let size = size.unwrap();
+    let mut third = Creator::<[u8; 2]>::new(&mut [0; 2]).push(|w| w.set(1));
+    assert!(third.is_ok());
+    third = Creator::<[u8; 0]>::new(&mut []).push(|w| w.set(1));
+    assert!(third.is_err());
+
+    let schema = schema_of::<Rows>();
+    assert!(schema.check_and_clear(&mut buffer.0));
+    assert_eq!(buffer.0[..size], write(0, 2).1 .0[..size]);
+    let view = Checker::check::<Rows>(&buffer.0[..size]).unwrap();
+    let (texts, numbers) = view.get(1).unwrap().get();
+    assert_eq!(format!("{texts:?} {numbers:?}"), "[first, x] [1, 2, 1]");
+    assert_eq!(numbers.as_array(), Some(&[1, 2, 1]));
+    assert!(view.get(2).is_none() && numbers.iter().len() == 3);
+
+    // a damaged string in the last element, and a buffer which is too short for all elements
+    let last = size_of::<Rows>() / 2 + 12;
+    buffer.0[last..last + 4].copy_from_slice(&2000u32.to_le_bytes());
+    for len in [size, size_of::<Rows>() - 1] {
+        assert!(Checker::check::<Rows>(&buffer.0[..len]).is_err());
+        assert!(!schema.check(&buffer.0[..len]));
+    }
+    let mut bytes = Vec::new();
+    <[u8; 300]>::schema(&mut bytes);
+    assert_eq!(bytes, [0x67, 0x7d, 0xac, 0x02]);
+}
+
 /// Descriptions come from guests as well
 #[test]
 fn invalid_schemas() {
@@ -313,6 +363,16 @@ fn invalid_schemas() {
         &[0x6b, 1, 0x7d],                      // option doesn't have a flag
         &[0x6a, 2, 0],                         // unknown flag
         &[0x68, 0],                            // handle
+        &[0x67, 0x7d],                         // missing length
+        &[0x67, 0x7d, 0],                      // no elements
+        // larger than any block, also if the size overflows
+        &[0x67, 0x77, 0xff, 0xff, 0xff, 0xff, 0x0f],
+        &[
+            &[0x67; 9][..],
+            &[0x7d],
+            &[0xff, 0xff, 0xff, 0xff, 0x0f].repeat(9),
+        ]
+        .concat(),
         &nested(64),
         &nested(100_000),
         &[vec![0x72, 0xff, 0xff, 0x03], vec![0x7d; 0xffff]].concat(),
