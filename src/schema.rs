@@ -42,17 +42,21 @@ struct Node {
     size: usize,
     align: usize,
     kind: Kind,
+    /// every bit pattern is valid
+    always_valid: bool,
+    /// the value uses all of its bytes and doesn't refer to others
+    dense: bool,
 }
 
 #[derive(Debug)]
 enum Kind {
-    /// every bit pattern is valid
+    /// a number
     Any,
     Bool,
     Char,
     String,
     List(Box<Node>),
-    /// position and type, without the ones which are always valid
+    /// position and type
     Record(Vec<(usize, Node)>),
     /// position of the payload
     Variant(usize, Vec<Option<Node>>),
@@ -102,7 +106,16 @@ impl Parser<'_> {
         let plain = |size, kind| Node {
             size,
             align: size,
+            always_valid: matches!(kind, Kind::Any),
             kind,
+            dense: true,
+        };
+        let reference = |kind| Node {
+            size: 8,
+            align: 4,
+            kind,
+            always_valid: false,
+            dense: false,
         };
         Some(match self.byte()? {
             BOOL => plain(1, Kind::Bool),
@@ -111,16 +124,8 @@ impl Parser<'_> {
             0x79 | 0x7a | 0x76 => plain(4, Kind::Any),
             0x77 | 0x78 | 0x75 => plain(8, Kind::Any),
             CHAR => plain(4, Kind::Char),
-            STRING => Node {
-                size: 8,
-                align: 4,
-                kind: Kind::String,
-            },
-            LIST => Node {
-                size: 8,
-                align: 4,
-                kind: Kind::List(Box::new(self.node(depth)?)),
-            },
+            STRING => reference(Kind::String),
+            LIST => reference(Kind::List(Box::new(self.node(depth)?))),
             RECORD => {
                 let (mut end, mut align, mut fields) = (0usize, 1, Vec::new());
                 for _ in 0..self.number()? {
@@ -128,17 +133,16 @@ impl Parser<'_> {
                     let position = end.next_multiple_of(field.align);
                     end = position + field.size;
                     align = align.max(field.align);
-                    if !field.always_valid() {
-                        fields.push((position, field));
-                    }
+                    fields.push((position, field));
                 }
+                let size = end.next_multiple_of(align);
+                let used: usize = fields.iter().map(|(_, field)| field.size).sum();
                 Node {
-                    size: end.next_multiple_of(align),
+                    size,
                     align,
-                    kind: match fields.is_empty() {
-                        true => Kind::Any,
-                        false => Kind::Record(fields),
-                    },
+                    always_valid: fields.iter().all(|(_, field)| field.always_valid),
+                    dense: used == size && fields.iter().all(|(_, field)| field.dense),
+                    kind: Kind::Record(fields),
                 }
             }
             VARIANT => {
@@ -188,17 +192,18 @@ fn variant(cases: Vec<Option<Node>>) -> Node {
     Node {
         size: (position + size).next_multiple_of(align),
         align,
+        always_valid: false,
+        dense: size == 0,
         kind: Kind::Variant(position, cases),
     }
 }
 
 impl Node {
-    fn always_valid(&self) -> bool {
-        matches!(self.kind, Kind::Any)
-    }
-
     /// `data` starts with this value and continues up to the end of the block
     fn check(&self, data: &[u8], checker: &mut Checker) -> bool {
+        if self.always_valid {
+            return true;
+        }
         match &self.kind {
             Kind::Any => true,
             Kind::Bool => data[0] <= 1,
@@ -213,7 +218,7 @@ impl Node {
             Kind::List(element) => {
                 let (offset, len) = list(data);
                 checker.elements(data, 8, offset, len, element.size, element.align)
-                    && (element.always_valid()
+                    && (element.always_valid
                         || (0..len)
                             .all(|i| element.check(&data[offset + i * element.size..], checker)))
             }
@@ -225,6 +230,140 @@ impl Node {
                     Some(Some(payload)) => payload.check(&data[*position..], checker),
                     Some(None) => true,
                     None => false,
+                }
+            }
+        }
+    }
+}
+
+/// Which bytes of a block belong to the value.
+///
+/// Values are usually written from start to end, so there are only a few contiguous runs. The map is
+/// just needed if there are more of them.
+struct Used {
+    runs: [(usize, usize); RUNS],
+    count: usize,
+    /// one bit for each byte, empty if it isn't needed
+    map: Vec<u64>,
+    len: usize,
+}
+
+const RUNS: usize = 4;
+
+impl Used {
+    fn new(len: usize) -> Self {
+        Used {
+            runs: [(0, 0); RUNS],
+            count: 0,
+            map: Vec::new(),
+            len,
+        }
+    }
+
+    fn mark(&mut self, start: usize, len: usize) {
+        for run in self.runs[..self.count].iter_mut() {
+            if run.1 == start {
+                run.1 += len;
+                return;
+            }
+        }
+        if self.count == RUNS {
+            // give up the one which is most likely complete
+            let (start, end) = self.runs[0];
+            self.mark_map(start, end);
+            self.runs.copy_within(1.., 0);
+            self.count -= 1;
+        }
+        self.runs[self.count] = (start, start + len);
+        self.count += 1;
+    }
+
+    fn mark_map(&mut self, start: usize, end: usize) {
+        if self.map.is_empty() {
+            self.map = vec![0; self.len.div_ceil(64)];
+        }
+        let mut position = start;
+        while position < end {
+            let bit = position % 64;
+            let count = (64 - bit).min(end - position);
+            self.map[position / 64] |= u64::MAX >> (64 - count) << bit;
+            position += count;
+        }
+    }
+
+    fn clear_others(mut self, data: &mut [u8]) {
+        if self.map.is_empty() {
+            let runs = &mut self.runs[..self.count];
+            runs.sort_unstable();
+            let mut position = 0;
+            for (start, end) in runs.iter().copied() {
+                if start > position {
+                    data[position..start].fill(0);
+                }
+                position = position.max(end);
+            }
+            data[position..].fill(0);
+            return;
+        }
+        for i in 0..self.count {
+            let (start, end) = self.runs[i];
+            self.mark_map(start, end);
+        }
+        for (used, bytes) in self.map.iter().zip(data.chunks_mut(64)) {
+            if *used == 0 {
+                bytes.fill(0);
+            } else if *used != u64::MAX {
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    if used >> i & 1 == 0 {
+                        *byte = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Node {
+    /// Mark what `check` has looked at and all numbers, the value at `start` is valid
+    fn mark(&self, data: &[u8], start: usize, used: &mut Used) {
+        if self.dense {
+            return used.mark(start, self.size);
+        }
+        // the offset of an empty list has no meaning, so it could be old data as well
+        let mark_list = |used: &mut Used, len| match len {
+            0 => used.mark(start + 4, 4),
+            _ => used.mark(start, 8),
+        };
+        match &self.kind {
+            Kind::Any | Kind::Bool | Kind::Char | Kind::Enum(_) | Kind::Flags(_) => {
+                unreachable!("dense")
+            }
+            Kind::String => {
+                let (offset, len) = list(&data[start..]);
+                mark_list(used, len);
+                used.mark(start + if len == 0 { 0 } else { offset }, len);
+            }
+            Kind::List(element) => {
+                let (offset, len) = list(&data[start..]);
+                mark_list(used, len);
+                if len > 0 && element.dense {
+                    used.mark(start + offset, len * element.size);
+                } else {
+                    for i in 0..len {
+                        element.mark(data, start + offset + i * element.size, used);
+                    }
+                }
+            }
+            Kind::Record(fields) => {
+                for (position, field) in fields {
+                    field.mark(data, start + position, used);
+                }
+            }
+            Kind::Variant(position, cases) => {
+                let tag = tag_size(cases.len());
+                used.mark(start, tag);
+                if let Some(payload) = &cases[raw(&data[start..], tag) as usize] {
+                    payload.mark(data, start + position, used);
                 }
             }
         }
@@ -262,5 +401,18 @@ impl Schema {
         };
         buffer.as_ptr() as usize % self.0.align == 0
             && self.0.check(buffer, &mut Checker::with_budget(budget))
+    }
+
+    /// Like [`Schema::check`]. If the value is valid everything which doesn't belong to it is set to
+    /// zero: padding, the payload of other cases, and room between the parts. These bytes can
+    /// contain previous contents of the buffer, or of the memory of the writer.
+    pub fn check_and_clear(&self, buffer: &mut [u8]) -> bool {
+        if !self.check(buffer) {
+            return false;
+        }
+        let mut used = Used::new(buffer.len());
+        self.0.mark(buffer, 0, &mut used);
+        used.clear_others(buffer);
+        true
     }
 }

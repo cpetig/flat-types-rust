@@ -199,6 +199,22 @@ fn damaged() {
         }
         let result = Checker::check::<Root>(&copy.0[..len]);
         assert_eq!(schema.check(&copy.0[..len]), result.is_ok());
+        if accepted < 20_000 {
+            // whatever is left doesn't change the value
+            let before = result.as_ref().ok().map(|view| visit(*view));
+            let mut cleared = Aligned(copy.0);
+            assert_eq!(
+                schema.check_and_clear(&mut cleared.0[..len]),
+                before.is_some()
+            );
+            match before {
+                Some(before) => {
+                    let after = Checker::check::<Root>(&cleared.0[..len]).unwrap();
+                    assert_eq!(visit(after), before);
+                }
+                None => assert_eq!(cleared.0, copy.0),
+            }
+        }
         match result {
             Ok(view) => {
                 std::hint::black_box(visit(view));
@@ -212,6 +228,40 @@ fn damaged() {
         accepted > 10_000 && rejected > 10_000,
         "{accepted} {rejected}"
     );
+}
+
+/// The bytes only depend on the value, not on the previous contents
+#[test]
+fn clear_unused() {
+    let schema = schema_of::<Root>();
+    let write = |old: u8| {
+        let mut buffer = Aligned([old; 1024]);
+        let size = fill(&mut buffer.0).unwrap().len();
+        // larger than the value, with something behind it
+        assert!(schema.check_and_clear(&mut buffer.0[..size + 100]));
+        assert!(buffer.0[size..size + 100].iter().all(|b| *b == 0));
+        assert!(buffer.0[size + 100..].iter().all(|b| *b == old));
+        (buffer, size)
+    };
+    let ((a, size), (b, _)) = (write(0), write(0xa5));
+    assert_eq!(a.0[..size], b.0[..size]);
+    let view = Checker::check::<Root>(&b.0[..size]).unwrap();
+    let mut original = Aligned([0; 1024]);
+    let expected = visit(fill(&mut original.0).unwrap());
+    assert_eq!(visit(view), expected);
+
+    // record { u8, u32 }: only numbers, but there is padding
+    let padded = Schema::parse(&[0x70, 0x72, 2, 0x7d, 0x79]).unwrap();
+    let mut data = Aligned([0xff; 1024]);
+    data.0[..8].copy_from_slice(&[12, 0, 0, 0, 1, 0, 0, 0]);
+    assert!(padded.check_and_clear(&mut data.0[..24]));
+    let expected = [
+        [12, 0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0xff, 0, 0, 0],
+        [0xff; 8],
+    ];
+    assert_eq!(data.0[..20], expected.concat()[..20]);
+    assert_eq!(data.0[20..24], [0; 4]);
 }
 
 /// Many lists sharing the same elements would take a time of n^2 to visit
