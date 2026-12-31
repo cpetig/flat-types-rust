@@ -1,5 +1,5 @@
 //! Primitive types: integers, floats, bool and char, always little endian
-use crate::{Assign, Creator, Error, View};
+use crate::{Assign, Checker, Creator, Error, Flat, View};
 use std::fmt::Debug;
 
 /// Primitive types where every bit pattern is valid, so that lists of them can be accessed
@@ -47,15 +47,42 @@ macro_rules! primitive {
 }
 
 macro_rules! plain {
-    ($($t:ty)*) => {$(
+    ($($t:ident $code:literal)*) => {$(
         primitive!($t, $t, |raw| raw, |value| value;);
         // Safety: integers and floats have neither padding nor invalid values
         unsafe impl Plain for $t {}
+        impl Flat for $t {
+            const ALWAYS_VALID: bool = true;
+            fn check(_: View<'_, Self>, _: &mut Checker) -> bool {
+                true
+            }
+            fn schema(out: &mut Vec<u8>) {
+                out.push($code);
+            }
+        }
     )*};
 }
 
-plain!(u8 i8 u16 i16 u32 i32 u64 i64 f32 f64);
+plain!(u8 0x7d i8 0x7e u16 0x7b i16 0x7c u32 0x79 i32 0x7a u64 0x77 i64 0x78 f32 0x76 f64 0x75);
 primitive! {
     bool, u8, |raw| raw != 0, |value| value as u8;
     char, u32, |raw| char::from_u32(raw).expect("valid char"), |value| value as u32;
+}
+
+impl Flat for bool {
+    fn check(view: View<'_, Self>, _: &mut Checker) -> bool {
+        view.buffer[0] <= 1
+    }
+    fn schema(out: &mut Vec<u8>) {
+        out.push(crate::schema::BOOL);
+    }
+}
+
+impl Flat for char {
+    fn check(view: View<'_, Self>, _: &mut Checker) -> bool {
+        char::from_u32(View::<u32>::new(view.buffer).get()).is_some()
+    }
+    fn schema(out: &mut Vec<u8>) {
+        out.push(crate::schema::CHAR);
+    }
 }

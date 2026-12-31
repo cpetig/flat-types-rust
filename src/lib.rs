@@ -1,17 +1,24 @@
+mod check;
 mod error;
 mod index_type;
 mod integers;
 mod option;
+mod scalar;
+pub mod schema;
 mod string;
+mod tuple;
 mod vec;
 mod view;
 mod writer;
 
+pub use check::{Checker, Flat};
 pub use error::Error;
 pub use index_type::IndexType;
 pub use integers::Plain;
 pub use option::{Option, Result};
+pub use scalar::Scalar;
 pub use string::String;
+pub use tuple::*;
 pub use vec::Vec;
 pub use view::{View, Visit};
 pub use writer::{Assign, Creator, Fill};
@@ -148,9 +155,7 @@ mod tests {
         let mut writer = Creator::<Vec<Vec<f64, u32>, u32>>::new(&mut buffer.0);
         writer.allocate(2).unwrap();
         writer.push(|w| w.copy_from_slice(&[1.5])).unwrap();
-        writer
-            .push(|w| w.fill_slice(2, |s| s[1] = 2.5))
-            .unwrap();
+        writer.push(|w| w.fill_slice(2, |s| s[1] = 2.5)).unwrap();
         let view = writer.finish().unwrap();
         assert_eq!(view.get(0).unwrap().as_slice(), Some(&[1.5][..]));
         assert_eq!(view.get(1).unwrap().as_slice(), Some(&[0.0, 2.5][..]));

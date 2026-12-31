@@ -1,4 +1,4 @@
-use super::{Assign, Creator, Error, IndexType, View};
+use super::{Assign, Checker, Creator, Error, Flat, IndexType, View};
 use std::fmt::Debug;
 
 /// String inside a flat buffer
@@ -11,14 +11,33 @@ pub struct String<IDX> {
 }
 
 impl<'a, IDX: IndexType + Copy> View<'a, String<IDX>> {
+    fn bytes(&self) -> &'a [u8] {
+        let start = IDX::read(self.buffer);
+        match IDX::read(&self.buffer[size_of::<IDX>()..]) {
+            // the offset has no meaning
+            0 => &[],
+            len => &self.buffer[start..][..len],
+        }
+    }
+
     /// the contents, cut off at the first invalid UTF-8 sequence
     pub fn as_str(&self) -> &'a str {
-        let start = IDX::read(self.buffer);
-        let len = IDX::read(&self.buffer[std::mem::size_of::<IDX>()..]);
-        let view = &self.buffer[start..][..len];
+        let view = self.bytes();
         std::str::from_utf8(view)
             .or_else(|e| std::str::from_utf8(&view[..e.valid_up_to()]))
             .unwrap()
+    }
+}
+
+impl Flat for String<u32> {
+    fn check(view: View<'_, Self>, checker: &mut Checker) -> bool {
+        let offset = u32::read(view.buffer);
+        let len = u32::read(&view.buffer[4..]);
+        checker.elements(view.buffer, 8, offset, len, 1, 1)
+            && std::str::from_utf8(view.bytes()).is_ok()
+    }
+    fn schema(out: &mut Vec<u8>) {
+        out.push(crate::schema::STRING);
     }
 }
 

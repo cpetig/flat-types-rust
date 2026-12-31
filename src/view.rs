@@ -1,3 +1,4 @@
+use crate::IndexType;
 use std::marker::PhantomData;
 
 /// Read access to a particular type inside a flat buffer
@@ -31,6 +32,10 @@ impl<'a, T: Copy> View<'a, T> {
     /// access a field of a record at `offset`, used by generated code
     pub fn field<U: Copy>(&self, offset: usize) -> View<'a, U> {
         View::new(&self.buffer[offset..])
+    }
+    /// number of the case of a variant, stored as an `IDX`, used by generated code
+    pub fn discriminant<IDX: IndexType>(&self) -> usize {
+        IDX::read(self.buffer)
     }
 }
 

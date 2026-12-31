@@ -1,5 +1,5 @@
 use super::writer::Fill;
-use super::{Creator, Error, IndexType, Plain, View};
+use super::{Checker, Creator, Error, Flat, IndexType, Plain, View};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
@@ -22,6 +22,10 @@ impl<'a, T: Copy, IDX: IndexType + Copy> View<'a, Vec<T, IDX>> {
 
     /// everything from the first element on
     fn elements(&self) -> &'a [u8] {
+        if self.count() == 0 {
+            // nothing to locate: C and C++ leave the offset of an empty list at zero
+            return &[];
+        }
         &self.buffer[IDX::read(self.buffer)..]
     }
 
@@ -42,7 +46,6 @@ impl<'a, T: Copy, IDX: IndexType + Copy> View<'a, Vec<T, IDX>> {
     {
         let count = self.count();
         if count == 0 {
-            // nothing to locate: C and C++ leave the offset of an empty list at zero
             return Some(&[]);
         }
         let bytes = &self.elements()[..count.checked_mul(size_of::<T>())?];
@@ -51,6 +54,19 @@ impl<'a, T: Copy, IDX: IndexType + Copy> View<'a, Vec<T, IDX>> {
         }
         // Safety: in bounds and aligned (checked above), any bit pattern is valid (`Plain`)
         Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), count) })
+    }
+}
+
+impl<T: Flat> Flat for Vec<T, u32> {
+    fn check(view: View<'_, Self>, checker: &mut Checker) -> bool {
+        let offset = u32::read(view.buffer);
+        let (size, align) = (size_of::<T>(), align_of::<T>());
+        checker.elements(view.buffer, 8, offset, view.count(), size, align)
+            && (T::ALWAYS_VALID || view.iter().all(|element| checker.nested(element)))
+    }
+    fn schema(out: &mut std::vec::Vec<u8>) {
+        out.push(crate::schema::LIST);
+        T::schema(out);
     }
 }
 
